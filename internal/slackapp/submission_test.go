@@ -1,6 +1,7 @@
 package slackapp
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/socketmode"
@@ -215,5 +217,40 @@ func TestHandleEvent_AcksUnexpectedData(t *testing.T) {
 		if len(*acks) != 1 || (*acks)[0].envelopeID != "env-2" {
 			t.Errorf("%s: acks = %+v", typ, *acks)
 		}
+	}
+}
+
+// Jira が応答しないまま処理の期限が切れても、結果を確認できなかったことをスレッドに知らせる
+func TestHandleSubmission_RepliesAfterDeadline(t *testing.T) {
+	fs, api := newFakeSlack(t)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/issue") {
+			<-release
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) }) // srv.Close は処理中のリクエストを待つので、先に放す
+	cfg := &config.Config{
+		AllowedIDs: map[string]struct{}{"U0OK": {}},
+		Jira:       jira.Config{BaseURL: "https://jira.example", APIBase: srv.URL, ProjectKey: "OPS", IssueTypeID: "10002"},
+	}
+	app := New(cfg, api, nil, jira.New(cfg.Jira))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	app.handleSubmission(ctx, submissionCallback(t, "U0OK", buttonMeta))
+
+	if ctx.Err() == nil {
+		t.Fatal("処理の期限が切れていない")
+	}
+	post := fs.form(t, "chat.postMessage")
+	if post.Get("thread_ts") != "111.222" || !strings.Contains(post.Get("text"), "確認できませんでした") {
+		t.Errorf("スレッドへの返信: %v", post)
+	}
+	if slices.Contains(fs.snapshot(), "chat.update") {
+		t.Error("作成できたか分からないので、ボタンは残すこと")
 	}
 }
