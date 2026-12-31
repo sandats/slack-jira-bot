@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -77,7 +78,21 @@ type buttonValue struct {
 }
 
 // taskTimeout は 1 回のイベント処理にかける上限。終了時の待ち時間（main の 20 秒）内に収まるようにする。
-const taskTimeout = 15 * time.Second
+// 期限が切れたあとの返信（replyTimeout が最大 2 回: ボタンの更新とスレッドへの返信）も含めて収める。
+const taskTimeout = 12 * time.Second
+
+// replyTimeout は、処理の期限が近い・切れているときでも利用者への返信に確保する時間。
+const replyTimeout = 3 * time.Second
+
+// replyContext は利用者への返信に使う context を返す。処理の期限が切れていても、結果は必ず知らせる
+// （知らされないと、利用者がもう一度実行して重複したチケットができる）。
+func replyContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(replyTimeout)
+	if d, ok := ctx.Deadline(); ok && d.After(deadline) {
+		deadline = d
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
+}
 
 // spawn は処理をゴルーチンで実行する（イベントループを塞がない）。
 // 処理には taskTimeout 付きの context を渡し、Slack・Jira の呼び出しが詰まっても必ず終わるようにする。
@@ -469,6 +484,11 @@ func (a *App) handleSubmission(ctx context.Context, cb slack.InteractionCallback
 		slog.Error("Jira チケット作成に失敗", "ref", ref, "user", user, "error", err)
 		text = fmt.Sprintf("<@%s> Jira チケットの作成に失敗しました。時間をおいて再度お試しください。"+
 			"解決しない場合は管理者に連絡してください（参照 ID: %s）", user, ref)
+		if errors.Is(err, context.DeadlineExceeded) {
+			// 応答が届かなかっただけで、Jira 側では作成されていることがある
+			text = fmt.Sprintf("<@%s> Jira から時間内に応答がなく、チケットを作成できたか確認できませんでした。"+
+				"重複を避けるため、Jira にチケットがないことを確かめてから再度お試しください（参照 ID: %s）", user, ref)
+		}
 	} else {
 		slog.Info("Jira チケット作成成功", "key", key, "user", user)
 		text = fmt.Sprintf("<@%s> チケットを作成しました: %s/browse/%s", user, a.cfg.Jira.BaseURL, key)
@@ -554,6 +574,8 @@ func (a *App) postCreateButton(ctx context.Context, ch, threadTS string) error {
 // markButtonDone は「Jira チケットを作成」ボタンのメッセージを作成済みの表示に置き換え、ボタンを消す。
 // 失敗してもチケットは作成済みなのでログだけ残す。
 func (a *App) markButtonDone(ctx context.Context, ch, ts, user, key string) {
+	ctx, cancel := replyContext(ctx)
+	defer cancel()
 	text := fmt.Sprintf("<@%s> が Jira チケット <%s/browse/%s|%s> を作成しました。", user, a.cfg.Jira.BaseURL, key, key)
 	_, _, _, err := a.api.UpdateMessageContext(ctx, ch, ts,
 		slack.MsgOptionText(text, false),
@@ -607,6 +629,8 @@ func (a *App) runTransitionCommand(ctx context.Context, uid, ch, replyTS, action
 
 // replyEphemeral は本人にだけ見えるメッセージをスレッドに返す。失敗してもログのみ。
 func (a *App) replyEphemeral(ctx context.Context, ch, user, threadTS, text string) {
+	ctx, cancel := replyContext(ctx)
+	defer cancel()
 	opts := []slack.MsgOption{slack.MsgOptionText(text, false)}
 	if threadTS != "" {
 		opts = append(opts, slack.MsgOptionTS(threadTS))
@@ -617,6 +641,8 @@ func (a *App) replyEphemeral(ctx context.Context, ch, user, threadTS, text strin
 }
 
 func (a *App) replyThread(ctx context.Context, ch, threadTS, text string) {
+	ctx, cancel := replyContext(ctx)
+	defer cancel()
 	opts := []slack.MsgOption{slack.MsgOptionText(text, false)}
 	if threadTS != "" {
 		opts = append(opts, slack.MsgOptionTS(threadTS))
